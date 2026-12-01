@@ -492,7 +492,9 @@ def delete_many(ns: Any, args: Any) -> dict:
     require_confirm(args, f"DELETE {n} messages ({unread} unread, {dates[0][:10]}..{dates[-1][:10]}) -> Deleted Items. "
                           f"Sample: {sample}" if n else "no messages match; nothing to delete")
     done, failed = [], []
-    for c in cands:
+    for n_done, c in enumerate(cands, 1):
+        if n_done % 25 == 0:
+            print(f"  progress: {n_done}/{n}", file=sys.stderr, flush=True)
         # Read everything BEFORE deleting: a moved item raises on any later access.
         try:
             record = {"subject": str(c.Subject or "")[:80], "date": _iso(c.ReceivedTime)}
