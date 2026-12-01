@@ -70,8 +70,8 @@ class Item:
         self.Complete = True
 
 
-def mail(subject="Hola", sender="Banco", days=0, unread=False, atts=(), **kw):
-    m = Item(43, Subject=subject, SenderName=sender, UnRead=unread, To="yo@x.com", CC="", Body="cuerpo",
+def mail(subject="Hola", sender="Banco", days=0, unread=False, atts=(), addr="info@banco.com", **kw):
+    m = Item(43, Subject=subject, SenderName=sender, SenderEmailAddress=addr, SenderEmailType="SMTP", UnRead=unread, To="yo@x.com", CC="", Body="cuerpo",
              ReceivedTime=dt.datetime(2026, 12, 1) - dt.timedelta(days=days), **kw)
     for a in atts:
         m.Attachments.append(Att(a))
@@ -433,3 +433,93 @@ def test_no_permanent_delete_and_no_shell_exec_in_source():
     src = open(o.__file__, encoding="utf-8").read()
     for forbidden in ("os.system", "subprocess", "Empty(", "HardDelete", "DeletePermanently"):
         assert forbidden not in src
+
+
+# ------------------------------- delete-many ------------------------------
+
+
+@pytest.fixture
+def spam_ns(ns):
+    spam = [mail(f"Promo {i}", "Canva", i, unread=(i % 2 == 0), addr="hello@engage.canva.com") for i in range(5)]
+    code = mail("Tu enlace seguro", "Anthropic", 3, addr="no-reply@mail.anthropic.com")
+    ns.f["inbox"].Items.extend(spam + [code])
+    for m in spam + [code]:
+        m.Parent = ns.f["inbox"]
+    return ns, spam, code
+
+
+def test_delete_many_requires_a_selector(ns):
+    assert run(ns, "mail", "delete-many", "--confirm")[0] == 1
+    assert all("Delete" not in m.calls for m in ns.f["inbox"].Items)
+
+
+def test_delete_many_preview_deletes_nothing(spam_ns):
+    ns, spam, _ = spam_ns
+    code, _ = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com")
+    assert code == 3 and all("Delete" not in m.calls for m in ns.f["inbox"].Items) and ns.sync_calls == 0
+
+
+def test_delete_many_by_domain_only_matching(spam_ns, tmp_path):
+    ns, spam, code_mail = spam_ns
+    code, res = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com", "--confirm")
+    assert code == 0 and res["deleted"] == 5 and res["failed"] == [] and res["synced"] is True
+    assert all(m.calls == ["Delete"] for m in spam)
+    assert code_mail.calls == [] and all(m.calls == [] for m in ns.f["inbox"].Items if m not in spam)
+    entry = logged(tmp_path)[-1]
+    assert entry["action"] == "mail.delete_many" and entry["count"] == 5
+
+
+def test_delete_many_domain_is_exact_not_substring(spam_ns):
+    ns, spam, code_mail = spam_ns
+    code, res = run(ns, "mail", "delete-many", "--from-domain", "canva.com", "--confirm")
+    assert code == 0 and res["deleted"] == 0  # engage.canva.com is a different domain
+
+
+def test_delete_many_cap_refuses(spam_ns):
+    ns, spam, _ = spam_ns
+    code, _ = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com", "--max", "3", "--confirm")
+    assert code == 1 and all(m.calls == [] for m in spam)
+
+
+def test_delete_many_before_and_subject_combine(spam_ns):
+    ns, spam, _ = spam_ns
+    code, res = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com", "--subject-contains", "promo",
+                    "--before", "2026-11-29", "--confirm")  # received 2026-12-01 minus i days: i>=3 -> 11-28, 11-27
+    assert code == 0 and res["deleted"] == 2
+    assert [m.calls for m in spam] == [[], [], [], ["Delete"], ["Delete"]]
+
+
+def test_delete_many_from_csv_rechecks_ids(spam_ns, tmp_path):
+    ns, spam, code_mail = spam_ns
+    f = tmp_path / "r.csv"
+    lines = ["categoria,entry_id", f"Marketing,{spam[0].EntryID}", f"Marketing,{spam[1].EntryID}",
+             f"Codigo,{code_mail.EntryID}", "Marketing,nope"]
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    code, res = run(ns, "mail", "delete-many", "--csv", str(f), "--category", "Marketing", "--confirm")
+    assert code == 0 and res["deleted"] == 2 and code_mail.calls == []
+    assert run(ns, "mail", "delete-many", "--csv", str(f), "--category", "Inexistente", "--confirm")[0] == 1
+
+
+def test_delete_many_counts_items_that_become_unreadable_after_delete(spam_ns):
+    """Real Outlook raises on ANY access to an item once it was moved to Deleted Items."""
+    ns, spam, _ = spam_ns
+    for m in spam:
+        def delete(m=m):
+            m.calls.append("Delete")
+            m.__class__ = type("Gone", (Item,), {"__getattribute__": _gone_getattribute})
+        m.Delete = delete
+    code, res = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com", "--confirm")
+    assert code == 0 and res["deleted"] == 5 and res["failed"] == []
+
+
+def _gone_getattribute(self, name):
+    if name in ("Subject", "ReceivedTime", "UnRead", "SenderName", "Parent", "EntryID"):
+        raise Exception("Se movió o eliminó el elemento.")
+    return object.__getattribute__(self, name)
+
+
+def test_delete_many_skips_items_already_in_deleted_items(spam_ns):
+    ns, spam, _ = spam_ns
+    spam[0].Parent = ns.f["deleted"]
+    code, res = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com", "--confirm")
+    assert code == 0 and res["deleted"] == 4 and len(res["failed"]) == 1 and spam[0].calls == []

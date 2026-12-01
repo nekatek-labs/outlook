@@ -28,6 +28,7 @@ required, 4 saved but sync not confirmed.
 from __future__ import annotations
 
 import argparse
+import csv
 import dataclasses
 import datetime as dt
 import json
@@ -274,7 +275,7 @@ def walk_folders(ns: Any) -> list[tuple[str, int]]:
 
 MUTATING = {
     ("mail", "draft"), ("mail", "send"), ("mail", "send-draft"), ("mail", "move"), ("mail", "mark"),
-    ("mail", "delete"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
+    ("mail", "delete"), ("mail", "delete-many"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
     ("contacts", "create"), ("contacts", "update"), ("contacts", "delete"),
     ("tasks", "create"), ("tasks", "complete"), ("tasks", "delete"),
 }
@@ -408,6 +409,106 @@ def delete_item(ns: Any, args: Any, classes: Iterable[int], label: str) -> dict:
     delete_to_deleted_items(ns, item)
     log_action(f"{label}.delete", title=title)
     return {"deleted": title, "note": "moved to Deleted Items"}
+
+
+def sender_domain(item: Any) -> str:
+    """Lower-case domain of the sender's SMTP address ('' if unknown/internal)."""
+    try:
+        addr = str(item.SenderEmailAddress or "")
+        if getattr(item, "SenderEmailType", "SMTP") == "EX":
+            addr = str(item.Sender.GetExchangeUser().PrimarySmtpAddress)
+    except Exception:
+        return ""
+    return addr.rsplit("@", 1)[-1].lower() if "@" in addr else ""
+
+
+def read_csv_ids(path: Path, category: Optional[str]) -> list[str]:
+    with Path(path).open(newline="", encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows or "entry_id" not in rows[0]:
+        raise ValueError(f"{path}: expected a CSV with an 'entry_id' column.")
+    if category:
+        rows = [r for r in rows if r.get("categoria") == category]
+        if not rows:
+            raise ValueError(f"No rows with categoria={category!r} in {path}.")
+    return [r["entry_id"] for r in rows if r.get("entry_id")]
+
+
+def find_bulk_candidates(ns: Any, args: Any) -> list[Any]:
+    """Mail items matching ALL given selectors. Needs at least one selector."""
+    domains = [d.lower().lstrip("@") for d in (args.from_domain or [])]
+    if not (domains or args.subject_contains or args.csv or args.before):
+        raise ValueError("Give at least one selector (--from-domain, --subject-contains, --before or --csv); "
+                         "deleting a whole folder is not allowed.")
+    before = parse_when(args.before) if args.before else None
+    needle = (args.subject_contains or "").casefold()
+
+    def ok(item: Any) -> bool:
+        if getattr(item, "Class", None) != CLS_MAIL:
+            return False
+        if domains and sender_domain(item) not in domains:
+            return False
+        if needle and needle not in str(item.Subject or "").casefold():
+            return False
+        if before is not None and naive(item.ReceivedTime) >= before:
+            return False
+        return True
+
+    if args.csv:
+        found = []
+        for eid in read_csv_ids(args.csv, args.category):
+            try:
+                it = ns.GetItemFromID(eid)
+            except Exception:
+                continue  # already gone
+            if ok(it):
+                found.append(it)
+        return found
+    folder = resolve_folder(ns, args.folder)
+    items = folder.Items
+    parts = []
+    if domains:
+        parts.append("(" + " OR ".join(f"\"urn:schemas:httpmail:fromemail\" LIKE '%@{d.replace(chr(39), '')}'" for d in domains) + ")")
+    if args.subject_contains:
+        parts.append(f"\"urn:schemas:httpmail:subject\" LIKE '%{needle.replace(chr(39), chr(39) * 2).replace('%', '')}%'")
+    if parts:
+        try:
+            items = items.Restrict("@SQL=" + " AND ".join(parts))
+        except Exception:
+            items = folder.Items
+    return [it for it in items if ok(it)]
+
+
+def delete_many(ns: Any, args: Any) -> dict:
+    if args.max < 1:
+        raise ValueError("--max must be at least 1.")
+    cands = find_bulk_candidates(ns, args)
+    n = len(cands)
+    if n > args.max:
+        raise ValueError(f"{n} messages match but --max is {args.max}. Narrow the selector or raise --max on purpose.")
+    unread = sum(1 for c in cands if c.UnRead)
+    dates = sorted(_iso(c.ReceivedTime) for c in cands)
+    sample = "; ".join(f"{_iso(c.ReceivedTime)[:10]} {str(c.SenderName)[:25]!s} | {str(c.Subject)[:60]}" for c in cands[:8])
+    require_confirm(args, f"DELETE {n} messages ({unread} unread, {dates[0][:10]}..{dates[-1][:10]}) -> Deleted Items. "
+                          f"Sample: {sample}" if n else "no messages match; nothing to delete")
+    done, failed = [], []
+    for c in cands:
+        # Read everything BEFORE deleting: a moved item raises on any later access.
+        try:
+            record = {"subject": str(c.Subject or "")[:80], "date": _iso(c.ReceivedTime)}
+        except Exception as exc:
+            failed.append({"subject": "?", "error": str(exc)[:120]})
+            continue
+        try:
+            delete_to_deleted_items(ns, c)
+        except Exception as exc:
+            failed.append({"subject": record["subject"], "error": str(exc)[:120]})
+            continue
+        done.append(record)
+    log_action("mail.delete_many", count=len(done), failed=len(failed),
+               domains=args.from_domain or [], subject_contains=args.subject_contains or "", csv=str(args.csv or ""),
+               items=done)
+    return {"matched": n, "deleted": len(done), "failed": failed, "note": "moved to Deleted Items"}
 
 
 def save_attachments(ns: Any, args: Any) -> dict:
@@ -712,6 +813,15 @@ def build_parser() -> argparse.ArgumentParser:
     de = mail.add_parser("delete", help="Move a message to Deleted Items (needs --confirm).")
     de.add_argument("entry_id")
     _confirm_flag(de, "delete")
+    dm = mail.add_parser("delete-many", help="Move many matching messages to Deleted Items (preview, cap and --confirm).")
+    dm.add_argument("--folder", default="inbox")
+    dm.add_argument("--from-domain", action="append", default=[], help="Sender domain, e.g. mail.anthropic.com. Repeatable.")
+    dm.add_argument("--subject-contains")
+    dm.add_argument("--before", help="Only messages received before YYYY-MM-DD.")
+    dm.add_argument("--csv", type=Path, help="Report CSV with an entry_id column (ids are re-checked against the other selectors).")
+    dm.add_argument("--category", help="With --csv: only rows with this 'categoria'.")
+    dm.add_argument("--max", type=int, default=100, help="Refuse if more than this many match (default 100).")
+    _confirm_flag(dm, "delete")
 
     cal = top.add_parser("calendar", help="Calendar.").add_subparsers(dest="cmd", required=True)
     cl = cal.add_parser("list", help="Events in a range (recurrences expanded).")
@@ -816,6 +926,8 @@ def dispatch(ns: Any, args: Any) -> Any:
             return save_attachments(ns, args)
         if c == "delete":
             return delete_item(ns, args, (CLS_MAIL,), "mail")
+        if c == "delete-many":
+            return delete_many(ns, args)
     if a == "calendar":
         if c == "list":
             start = parse_when(args.start) if args.start else dt.datetime.combine(dt.date.today(), dt.time())
