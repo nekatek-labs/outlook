@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 # Outlook object classes / default folders / item types
 CLS_APPOINTMENT, CLS_CONTACT, CLS_MAIL, CLS_TASK = 26, 40, 43, 48
@@ -649,8 +649,9 @@ def scan_folder(ns: Any, args: Any) -> list[dict]:
 def organize(ns: Any, args: Any) -> dict:
     """Sort messages of one folder into subfolders by subject patterns (JSON rules file).
 
-    Rules file: [{"subject_contains": ["text", ...], "move_to": "Path/Under/Mailbox"}, ...];
-    first matching rule wins. Substitute for Outlook rules, which cannot always be created via COM.
+    Rules file: [{"subject_contains": ["text", ...], "sender_contains": ["name", ...] (optional),
+    "move_to": "Path/Under/Mailbox"}, ...]; first matching rule wins. Use sender_contains for
+    automated mail so replies from people with the same subject stay where they are. Substitute for Outlook rules, which cannot always be created via COM.
     """
     rules = json.loads(Path(args.rules).read_text(encoding="utf-8"))
     root = mailbox_root(ns)
@@ -658,11 +659,16 @@ def organize(ns: Any, args: Any) -> dict:
     src = find_folder_path(root, args.path) if args.path else resolve_folder(ns, args.folder)
     plan = []
     for row in table_rows(src, args.path or args.folder):
-        subject = row["subject"].casefold()
+        subject, sender = row["subject"].casefold(), row["sender"].casefold()
         for r in rules:
-            if any(t.casefold() in subject for t in r["subject_contains"]):
-                plan.append((row, r["move_to"]))
-                break
+            if not any(t.casefold() in subject for t in r["subject_contains"]):
+                continue
+            # Optional guard: only automated senders. Replies from people reuse the same subject.
+            wanted = r.get("sender_contains")
+            if wanted and not any(w.casefold() in sender for w in wanted):
+                continue
+            plan.append((row, r["move_to"]))
+            break
     counts = collections.Counter(d for _, d in plan)
     if len(plan) > args.max:
         raise ValueError(f"{len(plan)} messages would move but --max is {args.max}. Raise --max on purpose.")
@@ -1294,8 +1300,9 @@ def main(argv: Optional[Sequence[str]] = None, ns: Any = None, out=None, sync_wa
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     exit_code = 0
-    if (args.area, args.cmd) in MUTATING and isinstance(result, dict):
-        # Every change is pushed to the server and checked, always.
+    nothing_matched = isinstance(result, dict) and result.get("matched") == 0
+    if (args.area, args.cmd) in MUTATING and isinstance(result, dict) and not nothing_matched:
+        # Every change is pushed to the server and checked, always (a no-op run changes nothing: no sync needed).
         result["synced"] = ensure_sync(ns, wait=sync_wait, timeout=45.0 if sync_wait else 0.0)
         if not result["synced"]:
             print("WARNING: change saved locally but sync with the server was NOT confirmed. "

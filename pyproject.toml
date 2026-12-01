@@ -1,6 +1,6 @@
 [project]
 name = "outlook"
-version = "2.1.0"
+version = "2.2.0"
 description = "Agent skill: classic Outlook on Windows via COM - mail, calendar, contacts, tasks, with confirmation for risky actions"
 requires-python = ">=3.9"
 license = "MIT"

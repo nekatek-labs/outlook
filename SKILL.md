@@ -4,7 +4,7 @@ description: Work with the user's Outlook on Windows through classic Outlook's C
 license: MIT
 compatibility: Windows 10/11 with classic Outlook (not "new Outlook") signed in; Python 3.9+ with pywin32 (or uv).
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Outlook (classic, COM)
@@ -80,6 +80,9 @@ JSON with `entry_id`s; changes add `"synced"`. Exit: `0` ok, `1` usage/environme
 - **Creating NEW "move to folder" rules through COM can be refused** ("one or more rules cannot be saved because of invalid actions or conditions") even though saving unchanged rules, editing existing ones and creating other kinds (categories) works. Do not loop on it: use `mail organize` (schedule it if the user wants continuity) or ask the user to create the rule in Outlook.
 - **Rules need a live Exchange session.** Outlook flips between offline and connected while syncing ("working offline", "RPC unavailable", "session logon failed"). The commands wait/retry; if it persists, tell the user Outlook has lost its Exchange connection instead of retrying forever.
 - **Times:** COM returns UTC-aware values for events and mail; the scripts convert to local time. Date-only fields (task due dates, all-day events) are shown as stored, without timezone shift.
+- **Never route by subject alone.** People reply with the same subject ("RE: PAGO CONGRESO ...") and a bulk run buries their messages. In `organize` rules add `sender_contains` for automated senders so replies from people stay put. Always run the preview first: a first run over the Inbox swept 252 messages that nobody had previewed, and 2 unread messages from people ended up in subfolders.
+- **Scheduled `organize` (Windows Task Scheduler).** Works, with three traps: (1) save the `.ps1` as UTF-8 **with BOM**, because Windows PowerShell 5.1 reads BOM-less files as ANSI and breaks accents in folder names (`Prácticas` -> mojibake -> "Folder not found"); (2) the default task settings refuse to start on battery and stay "Queued" forever (`-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`); (3) a no-op run must be cheap: `organize`/`move-many`/`delete-many` skip the sync when nothing matched. Log to `~/.outlook-skill/organize.log` and filter the `progress:` lines. COM starts classic Outlook hidden, so it does not need to be open.
+- Messages from a system you own can be **copies of notifications addressed to other people** ("Dear <student>, we request your validation..."): informational for you, not actions. Read a body before deciding it needs you.
 - Two Outlooks can run at once (new Outlook `olk.exe` and classic). Only classic has COM; a COM call starts classic hidden, so it can exit before syncing unless it stays open.
 
 ## Notes

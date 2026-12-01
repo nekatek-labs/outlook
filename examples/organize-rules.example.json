@@ -1,4 +1,4 @@
 [
-  {"subject_contains": ["Invoice", "Factura"], "move_to": "Finance/Invoices"},
+  {"subject_contains": ["Invoice", "Factura"], "sender_contains": ["billing@", "Accounting"], "move_to": "Finance/Invoices"},
   {"subject_contains": ["Weekly digest"], "move_to": "Newsletters"}
 ]

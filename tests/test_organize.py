@@ -71,6 +71,27 @@ def test_organize_preview_then_moves_only_matches(practicas, tmp_path):
     assert msgs[0].Parent.Name == "Horas" and msgs[1].Parent.Name == "Firmas"
 
 
+def test_organize_sender_guard_leaves_people_alone(practicas, tmp_path):
+    ns, pr, msgs = practicas
+    person = mail("RE: Registro de horas recibido · UIDE", "María Pérez")  # a human replying with the same subject
+    pr.Items.append(person)
+    person.Parent = pr
+    rf = tmp_path / "guard.json"
+    rf.write_text(json.dumps([{"subject_contains": ["Registro de horas"], "sender_contains": ["Ruta"],
+                               "move_to": "Practicas/Horas"}]), encoding="utf-8")
+    code, res = run(ns, "mail", "organize", "--rules", str(rf), "--path", "Practicas", "--confirm")
+    assert code == 0 and res["moved"] == 2  # the two automated ones only
+    assert person.calls == [] and person.Parent.Name == "Practicas"
+
+
+def test_organize_with_nothing_to_do_is_quiet_and_skips_sync(practicas, tmp_path):
+    ns, pr, msgs = practicas
+    rf = tmp_path / "none.json"
+    rf.write_text(json.dumps([{"subject_contains": ["no coincide con nada"], "move_to": "Practicas/Horas"}]), encoding="utf-8")
+    code, res = run(ns, "mail", "organize", "--rules", str(rf), "--path", "Practicas", "--confirm")
+    assert code == 0 and res["matched"] == 0 and "synced" not in res and ns.sync_calls == 0
+
+
 def test_organize_missing_destination_or_cap_changes_nothing(practicas, tmp_path):
     ns, pr, msgs = practicas
     bad = tmp_path / "bad.json"
