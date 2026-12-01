@@ -275,7 +275,7 @@ def walk_folders(ns: Any) -> list[tuple[str, int]]:
 
 MUTATING = {
     ("mail", "draft"), ("mail", "send"), ("mail", "send-draft"), ("mail", "move"), ("mail", "mark"),
-    ("mail", "delete"), ("mail", "delete-many"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
+    ("mail", "delete"), ("mail", "delete-many"), ("mail", "mark-many"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
     ("contacts", "create"), ("contacts", "update"), ("contacts", "delete"),
     ("tasks", "create"), ("tasks", "complete"), ("tasks", "delete"),
 }
@@ -509,6 +509,41 @@ def delete_many(ns: Any, args: Any) -> dict:
                domains=args.from_domain or [], subject_contains=args.subject_contains or "", csv=str(args.csv or ""),
                items=done)
     return {"matched": n, "deleted": len(done), "failed": failed, "note": "moved to Deleted Items"}
+
+
+def mark_many(ns: Any, args: Any) -> dict:
+    """Mark the messages listed in a report CSV as read (or unread). Needs --confirm."""
+    if args.max < 1:
+        raise ValueError("--max must be at least 1.")
+    wanted_unread = bool(args.unread)
+    ids = read_csv_ids(args.csv, args.category)
+    items, missing = [], 0
+    for eid in ids:
+        try:
+            it = ns.GetItemFromID(eid)
+        except Exception:
+            missing += 1
+            continue
+        if getattr(it, "Class", None) == CLS_MAIL and bool(it.UnRead) != wanted_unread:
+            items.append(it)
+    if len(items) > args.max:
+        raise ValueError(f"{len(items)} messages would change but --max is {args.max}. Raise --max on purpose.")
+    sample = "; ".join(f"{_iso(i.ReceivedTime)[:10]} {str(i.SenderName)[:22]} | {str(i.Subject)[:50]}" for i in items[:6])
+    require_confirm(args, f"MARK {len(items)} messages as {'UNREAD' if wanted_unread else 'READ'} "
+                          f"({missing} listed ids no longer exist). Sample: {sample}")
+    done = 0
+    failed = []
+    for n, it in enumerate(items, 1):
+        try:
+            it.UnRead = wanted_unread
+            it.Save()
+            done += 1
+        except Exception as exc:
+            failed.append({"error": str(exc)[:120]})
+        if n % 25 == 0:
+            print(f"  progress: {n}/{len(items)}", file=sys.stderr, flush=True)
+    log_action("mail.mark_many", count=done, failed=len(failed), unread=wanted_unread, csv=str(args.csv))
+    return {"matched": len(items), "changed": done, "failed": failed, "already_in_state_or_missing": len(ids) - len(items)}
 
 
 def save_attachments(ns: Any, args: Any) -> dict:
@@ -806,6 +841,12 @@ def build_parser() -> argparse.ArgumentParser:
     g = mk.add_mutually_exclusive_group(required=True)
     g.add_argument("--read", action="store_true")
     g.add_argument("--unread", action="store_true")
+    mm = mail.add_parser("mark-many", help="Mark the messages in a report CSV as read (default) or --unread. Needs --confirm.")
+    mm.add_argument("--csv", type=Path, required=True, help="CSV with an entry_id column.")
+    mm.add_argument("--category", help="Only rows whose 'categoria' equals this.")
+    mm.add_argument("--unread", action="store_true", help="Mark as unread instead of read.")
+    mm.add_argument("--max", type=int, default=500)
+    _confirm_flag(mm, "change read state in bulk")
     sa = mail.add_parser("save-attachments", help="Save attachments to a folder (scripts/executables skipped).")
     sa.add_argument("entry_id")
     sa.add_argument("--dir", required=True)
@@ -928,6 +969,8 @@ def dispatch(ns: Any, args: Any) -> Any:
             return delete_item(ns, args, (CLS_MAIL,), "mail")
         if c == "delete-many":
             return delete_many(ns, args)
+        if c == "mark-many":
+            return mark_many(ns, args)
     if a == "calendar":
         if c == "list":
             start = parse_when(args.start) if args.start else dt.datetime.combine(dt.date.today(), dt.time())

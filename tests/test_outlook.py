@@ -523,3 +523,34 @@ def test_delete_many_skips_items_already_in_deleted_items(spam_ns):
     spam[0].Parent = ns.f["deleted"]
     code, res = run(ns, "mail", "delete-many", "--from-domain", "engage.canva.com", "--confirm")
     assert code == 0 and res["deleted"] == 4 and len(res["failed"]) == 1 and spam[0].calls == []
+
+
+# ------------------------------- mark-many --------------------------------
+
+
+def _csv(tmp_path, items, cat="a"):
+    f = tmp_path / "m.csv"
+    lines = ["categoria,entry_id"] + [f"{cat},{i.EntryID}" for i in items] + [f"{cat},ghost"]
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(f)
+
+
+def test_mark_many_preview_then_marks_only_unread_mail(ns, tmp_path):
+    a, b, c = ns.f["inbox"].Items
+    a.UnRead, b.UnRead, c.UnRead = True, True, False
+    f = _csv(tmp_path, [a, b, c])
+    code, _ = run(ns, "mail", "mark-many", "--csv", f)
+    assert code == 3 and a.UnRead and b.UnRead and ns.sync_calls == 0
+    code, res = run(ns, "mail", "mark-many", "--csv", f, "--confirm")
+    assert code == 0 and res["changed"] == 2 and res["synced"] and not a.UnRead and not b.UnRead
+    assert a.calls == ["Save"] and c.calls == []  # c was already read: untouched
+
+
+def test_mark_many_category_cap_and_unread_flag(ns, tmp_path):
+    a, b, _ = ns.f["inbox"].Items
+    a.UnRead = b.UnRead = False
+    f = _csv(tmp_path, [a, b], cat="x")
+    assert run(ns, "mail", "mark-many", "--csv", f, "--category", "otra", "--confirm")[0] == 1
+    assert run(ns, "mail", "mark-many", "--csv", f, "--unread", "--max", "1", "--confirm")[0] == 1
+    code, res = run(ns, "mail", "mark-many", "--csv", f, "--category", "x", "--unread", "--confirm")
+    assert code == 0 and res["changed"] == 2 and a.UnRead and b.UnRead
