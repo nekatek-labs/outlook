@@ -202,6 +202,22 @@ def matches(s: Summary, sender: Optional[str], subject: Optional[str], unread: b
     return True
 
 
+def dasl_filter(sender: Optional[str], subject: Optional[str], unread: bool) -> Optional[str]:
+    """Server-side filter so Outlook narrows a big mailbox before we iterate."""
+    def like(prop: str, text: str) -> str:
+        safe = text.replace("'", "''").replace("%", "").replace('"', "")
+        return f'"urn:schemas:httpmail:{prop}" LIKE \'%{safe}%\''
+
+    parts = []
+    if sender:
+        parts.append(like("fromname", sender))
+    if subject:
+        parts.append(like("subject", subject))
+    if unread:
+        parts.append('"urn:schemas:httpmail:read" = 0')
+    return "@SQL=" + " AND ".join(parts) if parts else None
+
+
 def collect(items: Iterable[Any], *, folder: str = "", since: Optional[dt.datetime] = None, sender: Optional[str] = None,
             subject: Optional[str] = None, unread: bool = False, limit: int = 20, scan: int = 2000) -> list[Summary]:
     """Walk items newest-first keeping mails that pass the filters; ``scan`` caps work."""
@@ -341,9 +357,15 @@ def send_mail(ns: Any, args: Any) -> dict:
         raise ValueError("At least one --to is required.")
     if args.forward and not to:
         raise ValueError("--to is required to forward.")
-    kind = "reply to" if args.reply_to else "forward of" if args.forward else "new mail"
-    preview = (f"SEND {kind}: to={', '.join(to) or '(original sender)'} cc={', '.join(validate_addresses(args.cc)) or '-'} "
-               f"subject={args.subject!r} attachments={[Path(a).name for a in args.attach]} body={truncate(args.body or '', 300)[0]!r}")
+    kind, subject, who = "new mail", args.subject, ""
+    ref = args.reply_to or args.forward
+    if ref:
+        orig = get_item(ns, ref, (CLS_MAIL,))
+        kind = ("reply-all to" if args.all else "reply to") if args.reply_to else "forward of"
+        subject = args.subject or ("RE/FW: " + str(orig.Subject))
+        who = f" original={str(orig.Subject)!r} from {str(orig.SenderName)!r}"
+    preview = (f"SEND {kind}:{who} to={', '.join(to) or '(original sender)'} cc={', '.join(validate_addresses(args.cc)) or '-'} "
+               f"subject={subject!r} attachments={[Path(a).name for a in args.attach]} body={truncate(args.body or '', 300)[0]!r}")
     require_confirm(args, preview)
     mail = _compose(ns, to=args.to, cc=args.cc, subject=args.subject, body=args.body or "", attachments=args.attach,
                     reply_to=args.reply_to, reply_all=args.all, forward=args.forward)
@@ -766,6 +788,12 @@ def dispatch(ns: Any, args: Any) -> Any:
             since = parse_when(args.since) if args.since else None
             folder = resolve_folder(ns, args.folder)
             items = folder.Items
+            flt = dasl_filter(args.sender, args.subject, args.unread)
+            if flt:
+                try:
+                    items = items.Restrict(flt)
+                except Exception:
+                    items = folder.Items  # fall back to the (slower) Python-side filter
             items.Sort("[ReceivedTime]", True)
             return [dataclasses.asdict(r) for r in collect(items, folder=str(folder.Name), since=since, sender=args.sender,
                                                            subject=args.subject, unread=args.unread, limit=args.limit, scan=args.scan)]

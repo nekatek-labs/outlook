@@ -182,6 +182,16 @@ def test_list_filters(ns):
     assert len(run(ns, "mail", "list", "--limit", "1")[1]) == 1
 
 
+def test_list_uses_server_side_filter_and_escapes(ns):
+    flt = o.dasl_filter("o'brien", "50% off", True)
+    assert flt.startswith("@SQL=") and "o''brien" in flt
+    assert "50 off" in flt and "50% off" not in flt  # user % removed, only our wildcards remain
+    assert '"urn:schemas:httpmail:read" = 0' in flt
+    assert o.dasl_filter(None, None, False) is None
+    run(ns, "mail", "list", "--subject", "Aviso")
+    assert ns.f["inbox"].Items.restrict_text.startswith("@SQL=")
+
+
 def test_read_truncates_and_flags_untrusted(ns):
     ns.f["inbox"].Items[0].Body = "a" * 50
     code, msg = run(ns, "mail", "read", ns.f["inbox"].Items[0].EntryID, "--max-chars", "10")
