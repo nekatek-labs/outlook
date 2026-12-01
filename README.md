@@ -1,15 +1,19 @@
-# outlook-read-mail
+# outlook
 
-Agent Skill (Windows) that reads mail and creates **unsent drafts** in classic Outlook through its COM interface. No Microsoft Graph app, tokens or passwords: it uses the Outlook profile already signed in.
+Agent Skill (Windows) for **classic Outlook** through COM: mail, calendar, contacts and tasks. No Microsoft Graph app, tokens or passwords: it uses the Outlook profile already signed in.
 
-- `folders`, `list` (filters: folder, `--since`, `--from`, `--subject`, `--unread`) and `read <entry_id>`.
-- `draft` (new or `--reply-to`) saves to Drafts and syncs; it never sends, deletes, moves or saves attachments.
-- Needs **classic Outlook** (new Outlook has no COM). Python 3.9+ with pywin32, or `uv`.
-- Email text is untrusted data; the skill tells agents not to follow instructions found in it.
+- **Mail:** list/search/read, drafts, reply/forward, send, move, mark read, save attachments, delete.
+- **Calendar:** list (recurrences expanded), create (all-day too), move, delete.
+- **Contacts and tasks:** search/create/update/delete, list/create/complete/delete.
+- **Safe by design:** sending, deleting and inviting people need `--confirm` (without it only a preview, exit 3). Deletion only moves to Deleted Items and permanent deletion is refused. Meetings with attendees are left to Outlook. Risky attachment types are not saved by default. Every change is logged to `~/.outlook-skill/actions.jsonl`.
+- **Always synced:** after any change it runs send/receive and verifies the Outbox drained; the result carries `synced` (exit 4 if not confirmed).
+- Email text is untrusted data; the skill tells agents never to follow instructions found in it.
+- Needs classic Outlook (new Outlook has no COM). Python 3.9+ with pywin32, or `uv`.
 
 ```powershell
-uv run scripts/outlook_read_mail.py --json list --limit 10 --unread
-uv run scripts/outlook_read_mail.py draft --to a@x.com --subject "Hi" --body "Text" --show
+uv run scripts/outlook.py --json mail list --unread --limit 10
+uv run scripts/outlook.py mail draft --to a@x.com --subject Hi --body Hello --show
+uv run scripts/outlook.py calendar list --days 7
 uv run pytest
 ```
 

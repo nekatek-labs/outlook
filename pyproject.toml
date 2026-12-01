@@ -1,7 +1,7 @@
 [project]
-name = "outlook-read-mail"
-version = "1.0.0"
-description = "Agent skill: read-only access to mail in classic Outlook on Windows via its COM interface"
+name = "outlook"
+version = "2.0.0"
+description = "Agent skill: classic Outlook on Windows via COM - mail, calendar, contacts, tasks, with confirmation for risky actions"
 requires-python = ">=3.9"
 license = "MIT"
 dependencies = ["pywin32>=306; sys_platform == 'win32'"]
