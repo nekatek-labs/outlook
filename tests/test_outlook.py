@@ -91,9 +91,36 @@ class Items(list):
         return self
 
 
+class FolderList(list):
+    def Add(self, name):
+        f = Folder(name)
+        self.append(f)
+        return f
+
+
+class Rule:
+    def __init__(self, name):
+        self.Name, self.Enabled, self.ExecutionOrder = name, True, 1
+        self.Conditions = type("C", (), {"Subject": type("S", (), {"Enabled": False, "Text": ()})()})()
+        self.Actions = type("A", (), {"MoveToFolder": type("M", (), {"Enabled": False, "Folder": None})()})()
+
+
+class Rules(list):
+    saved = 0
+
+    def Create(self, name, kind):
+        assert kind == 0
+        r = Rule(name)
+        self.append(r)
+        return r
+
+    def Save(self, show):
+        Rules.saved += 1
+
+
 class Folder:
     def __init__(self, name, items=()):
-        self.Name, self.Items, self.Folders = name, Items(items), []
+        self.Name, self.Items, self.Folders = name, Items(items), FolderList()
         self.EntryID = f"folder-{name}"
         self.FolderPath = f"\\\\acct\\{name}"
         for i in items:
@@ -105,7 +132,9 @@ class NS:
         self.f = {n: Folder(n) for n in ("inbox", "sent", "drafts", "deleted", "junk", "outbox", "cal", "contacts", "tasks")}
         self.ids = {"inbox": 6, "sent": 5, "drafts": 16, "deleted": 3, "junk": 23, "outbox": 4, "cal": 9, "contacts": 10, "tasks": 13}
         self.Folders = [Folder("acct")]
-        self.Folders[0].Folders = [self.f["inbox"], Folder("Proyectos")]
+        self.Folders[0].Folders.extend([self.f["inbox"], Folder("Proyectos")])
+        self.rules = Rules()
+        self.DefaultStore = type("Store", (), {"GetRootFolder": lambda st: self.Folders[0], "GetRules": lambda st: self.rules})()
         self.Application = self
         self.sync_calls = 0
         self.created = []
@@ -114,7 +143,12 @@ class NS:
         return next(self.f[k] for k, v in self.ids.items() if v == n)
 
     def GetItemFromID(self, eid):
-        for f in self.f.values():
+        def walk(folder):
+            yield folder
+            for c in folder.Folders:
+                yield from walk(c)
+
+        for f in list(self.f.values()) + list(walk(self.Folders[0])):
             for i in f.Items:
                 if i.EntryID == eid:
                     return i
@@ -554,3 +588,62 @@ def test_mark_many_category_cap_and_unread_flag(ns, tmp_path):
     assert run(ns, "mail", "mark-many", "--csv", f, "--unread", "--max", "1", "--confirm")[0] == 1
     code, res = run(ns, "mail", "mark-many", "--csv", f, "--category", "x", "--unread", "--confirm")
     assert code == 0 and res["changed"] == 2 and a.UnRead and b.UnRead
+
+
+# ------------------------------- folders / move-many / rules --------------
+
+
+def _write_moves(path, dests, items):
+    lines = ["destino,entry_id"] + [f"{d},{getattr(i, 'EntryID', i)}" for d, i in zip(dests, items)]
+    path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+
+
+def test_folder_create_nested_and_idempotent(ns):
+    code, res = run(ns, "mail", "folder-create", "--path", "Practicas/Firmas")
+    assert code == 0 and res["created"] is True and res["synced"]
+    root = ns.Folders[0]
+    assert [f.Name for f in root.Folders[-1].Folders] == ["Firmas"]
+    code, res = run(ns, "mail", "folder-create", "--path", "practicas/firmas")  # case-insensitive
+    assert code == 0 and res["created"] is False and len(root.Folders) == 3
+
+
+def test_move_many_preview_then_moves_by_destination(ns, tmp_path):
+    run(ns, "mail", "folder-create", "--path", "Practicas/A")
+    run(ns, "mail", "folder-create", "--path", "Practicas/B")
+    a, b, c = ns.f["inbox"].Items
+    f = tmp_path / "m.csv"
+    _write_moves(f, ['Practicas/A', 'Practicas/A', 'Practicas/B'], [a.EntryID, b.EntryID, c.EntryID])
+    code, _ = run(ns, "mail", "move-many", "--csv", str(f))
+    assert code == 3 and a.calls == []
+    code, res = run(ns, "mail", "move-many", "--csv", str(f), "--confirm")
+    assert code == 0 and res["moved"] == 3 and res["by_folder"] == {"Practicas/A": 2, "Practicas/B": 1} and res["synced"]
+    assert a.Parent.Name == "A" and c.Parent.Name == "B"
+
+
+def test_move_many_missing_folder_or_cap_changes_nothing(ns, tmp_path):
+    a = ns.f["inbox"].Items[0]
+    f = tmp_path / "m.csv"
+    _write_moves(f, ['NoExiste/X'], [a.EntryID])
+    assert run(ns, "mail", "move-many", "--csv", str(f), "--confirm")[0] == 1 and a.calls == []
+    _write_moves(f, ['Proyectos', 'Proyectos'], [a.EntryID, a.EntryID])
+    assert run(ns, "mail", "move-many", "--csv", str(f), "--max", "1", "--confirm")[0] == 1 and a.calls == []
+
+
+def test_rule_create_needs_confirm_and_builds_move_rule(ns):
+    args = ("mail", "rule-create", "--name", "Registro de horas", "--subject-contains", "Registro de horas recibido",
+            "--subject-contains", "Otro", "--move-to", "Proyectos")
+    code, _ = run(ns, *args)
+    assert code == 3 and len(ns.rules) == 0
+    code, res = run(ns, *args, "--confirm")
+    r = ns.rules[0]
+    assert code == 0 and res["status"] == "created" and r.Name == "Registro de horas"
+    assert r.Conditions.Subject.Enabled and r.Conditions.Subject.Text == ("Registro de horas recibido", "Otro")
+    assert r.Actions.MoveToFolder.Enabled and r.Actions.MoveToFolder.Folder.Name == "Proyectos" and Rules.saved >= 1
+    assert run(ns, *args, "--confirm")[0] == 1  # duplicate name refused
+    assert [x["name"] for x in run(ns, "mail", "rule-list")[1]] == ["Registro de horas"]
+
+
+def test_rule_create_validates(ns):
+    assert run(ns, "mail", "rule-create", "--name", "x", "--move-to", "Proyectos", "--confirm")[0] == 1
+    assert run(ns, "mail", "rule-create", "--name", "x", "--subject-contains", "a", "--move-to", "NoExiste", "--confirm")[0] == 1
+    assert len(ns.rules) == 0

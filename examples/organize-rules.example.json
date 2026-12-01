@@ -1,0 +1,4 @@
+[
+  {"subject_contains": ["Invoice", "Factura"], "move_to": "Finance/Invoices"},
+  {"subject_contains": ["Weekly digest"], "move_to": "Newsletters"}
+]

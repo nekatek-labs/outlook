@@ -28,6 +28,7 @@ required, 4 saved but sync not confirmed.
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import dataclasses
 import datetime as dt
@@ -39,7 +40,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 # Outlook object classes / default folders / item types
 CLS_APPOINTMENT, CLS_CONTACT, CLS_MAIL, CLS_TASK = 26, 40, 43, 48
@@ -275,7 +276,7 @@ def walk_folders(ns: Any) -> list[tuple[str, int]]:
 
 MUTATING = {
     ("mail", "draft"), ("mail", "send"), ("mail", "send-draft"), ("mail", "move"), ("mail", "mark"),
-    ("mail", "delete"), ("mail", "delete-many"), ("mail", "mark-many"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
+    ("mail", "delete"), ("mail", "delete-many"), ("mail", "mark-many"), ("mail", "move-many"), ("mail", "folder-create"), ("mail", "rule-create"), ("mail", "organize"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
     ("contacts", "create"), ("contacts", "update"), ("contacts", "delete"),
     ("tasks", "create"), ("tasks", "complete"), ("tasks", "delete"),
 }
@@ -546,6 +547,210 @@ def mark_many(ns: Any, args: Any) -> dict:
             print(f"  progress: {n}/{len(items)}", file=sys.stderr, flush=True)
     log_action("mail.mark_many", count=done, failed=len(failed), unread=wanted_unread, csv=str(args.csv))
     return {"matched": len(items), "changed": done, "failed": failed, "already_in_state_or_missing": len(ids) - len(items)}
+
+
+def mailbox_root(ns: Any) -> Any:
+    return ns.DefaultStore.GetRootFolder()
+
+
+def find_folder_path(root: Any, path: str, create: bool = False) -> Any:
+    """Folder at 'A/B/C' under the mailbox root (exact names, case-insensitive)."""
+    parts = [p.strip() for p in path.replace("\\", "/").split("/") if p.strip()]
+    if not parts:
+        raise ValueError("Empty folder path.")
+    folder = root
+    for part in parts:
+        nxt = next((f for f in folder.Folders if str(f.Name).casefold() == part.casefold()), None)
+        if nxt is None:
+            if not create:
+                raise ValueError(f"Folder not found: {path!r} (missing {part!r}). Use 'mail folder-create'.")
+            nxt = folder.Folders.Add(part)
+        folder = nxt
+    return folder
+
+
+def folder_create(ns: Any, args: Any) -> dict:
+    root = mailbox_root(ns)
+    existed = True
+    try:
+        find_folder_path(root, args.path)
+    except ValueError:
+        existed = False
+    folder = find_folder_path(root, args.path, create=True)
+    log_action("folder.create", path=args.path, existed=existed)
+    return {"folder": str(folder.Name), "path": args.path, "created": not existed}
+
+
+def move_many(ns: Any, args: Any) -> dict:
+    """Move messages listed in a CSV (columns entry_id, destino) to their folders."""
+    with Path(args.csv).open(newline="", encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.DictReader(fh) if r.get("entry_id")]
+    if rows and "destino" not in rows[0]:
+        raise ValueError(f"{args.csv}: expected columns 'entry_id' and 'destino'.")
+    if len(rows) > args.max:
+        raise ValueError(f"{len(rows)} rows but --max is {args.max}. Raise --max on purpose.")
+    root = mailbox_root(ns)
+    dests = {d: find_folder_path(root, d) for d in {r["destino"] for r in rows}}  # all must exist
+    counts = collections.Counter(r["destino"] for r in rows)
+    summary = "; ".join(f"{n} -> {d}" for d, n in counts.most_common())
+    require_confirm(args, f"MOVE {len(rows)} messages: {summary}")
+    moved, failed = collections.Counter(), []
+    for n, r in enumerate(rows, 1):
+        try:
+            item = get_item(ns, r["entry_id"], (CLS_MAIL,))
+            item.Move(dests[r["destino"]])
+            moved[r["destino"]] += 1
+        except Exception as exc:
+            failed.append({"destino": r["destino"], "error": str(exc)[:100]})
+        if n % 25 == 0:
+            print(f"  progress: {n}/{len(rows)}", file=sys.stderr, flush=True)
+    log_action("mail.move_many", moved=dict(moved), failed=len(failed), csv=str(args.csv))
+    return {"matched": len(rows), "moved": sum(moved.values()), "by_folder": dict(moved), "failed": failed}
+
+
+TABLE_COLUMNS = ("EntryID", "Subject", "ReceivedTime", "SenderName", "UnRead")
+
+
+def table_rows(folder: Any, label: str = "") -> list[dict]:
+    """Bulk-read a folder through an Outlook table (seconds, not minutes).
+
+    Opening items one by one is very slow in folders that are not cached
+    locally (about 1 s per message); GetTable() returns the columns at once.
+    """
+    tbl = folder.GetTable()
+    tbl.Columns.RemoveAll()
+    for name in TABLE_COLUMNS:
+        tbl.Columns.Add(name)
+    out = []
+    while not tbl.EndOfTable:
+        v = tbl.GetNextRow().GetValues()
+        out.append({"entry_id": str(v[0]), "folder": label, "subject": str(v[1] or ""), "received": _iso(v[2]),
+                    "sender": str(v[3] or ""), "unread": bool(v[4])})
+    return out
+
+
+def scan_folder(ns: Any, args: Any) -> list[dict]:
+    root = mailbox_root(ns)
+    start = find_folder_path(root, args.path) if args.path else resolve_folder(ns, args.folder)
+    rows, stack = [], [(start, args.path or args.folder)]
+    while stack:
+        f, label = stack.pop(0)
+        rows.extend(table_rows(f, label))
+        if args.recursive:
+            stack.extend((c, f"{label}/{c.Name}") for c in f.Folders)
+    if args.csv:
+        with Path(args.csv).open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["folder", "received", "sender", "subject", "unread", "entry_id"])
+            w.writerows([r["folder"], r["received"], r["sender"], r["subject"], r["unread"], r["entry_id"]] for r in rows)
+    return rows[: args.limit] if args.limit else rows
+
+
+def organize(ns: Any, args: Any) -> dict:
+    """Sort messages of one folder into subfolders by subject patterns (JSON rules file).
+
+    Rules file: [{"subject_contains": ["text", ...], "move_to": "Path/Under/Mailbox"}, ...];
+    first matching rule wins. Substitute for Outlook rules, which cannot always be created via COM.
+    """
+    rules = json.loads(Path(args.rules).read_text(encoding="utf-8"))
+    root = mailbox_root(ns)
+    dests = {r["move_to"]: find_folder_path(root, r["move_to"]) for r in rules}  # all must exist
+    src = find_folder_path(root, args.path) if args.path else resolve_folder(ns, args.folder)
+    plan = []
+    for row in table_rows(src, args.path or args.folder):
+        subject = row["subject"].casefold()
+        for r in rules:
+            if any(t.casefold() in subject for t in r["subject_contains"]):
+                plan.append((row, r["move_to"]))
+                break
+    counts = collections.Counter(d for _, d in plan)
+    if len(plan) > args.max:
+        raise ValueError(f"{len(plan)} messages would move but --max is {args.max}. Raise --max on purpose.")
+    summary = "; ".join(f"{n} -> {d}" for d, n in counts.most_common()) or "nothing matches"
+    require_confirm(args, f"ORGANIZE {len(plan)} messages from {args.path or args.folder}: {summary}")
+    moved, failed = collections.Counter(), []
+    for n, (row, dest) in enumerate(plan, 1):
+        try:
+            get_item(ns, row["entry_id"], (CLS_MAIL,)).Move(dests[dest])
+            moved[dest] += 1
+        except Exception as exc:
+            failed.append({"destino": dest, "error": str(exc)[:100]})
+        if n % 25 == 0:
+            print(f"  progress: {n}/{len(plan)}", file=sys.stderr, flush=True)
+    log_action("mail.organize", source=args.path or args.folder, moved=dict(moved), failed=len(failed))
+    return {"matched": len(plan), "moved": sum(moved.values()), "by_folder": dict(moved), "failed": failed}
+
+
+def wait_connected(ns: Any, timeout: float = 60.0) -> None:
+    """Outlook flips between offline and connected while syncing; rules need the server."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            ns.DefaultStore.GetRules()
+            return
+        except Exception as exc:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Outlook stayed offline from Exchange ({exc}).") from None
+            time.sleep(3)
+
+
+def rules_list(ns: Any) -> list[dict]:
+    """Rules with conditions and destination; a catch-all rule with Stop shadows later rules."""
+    wait_connected(ns)
+    out = []
+    for r in ns.DefaultStore.GetRules():
+        item = {"name": str(r.Name).strip(), "enabled": bool(r.Enabled), "order": int(r.ExecutionOrder)}
+        try:
+            if r.Conditions.Subject.Enabled:
+                item["subject_contains"] = [str(t) for t in r.Conditions.Subject.Text]
+        except Exception:
+            pass
+        try:
+            if r.Conditions.From.Enabled:
+                item["from"] = [str(x.Name) for x in r.Conditions.From.Recipients]
+        except Exception:
+            pass
+        try:
+            if r.Actions.MoveToFolder.Enabled:
+                item["move_to"] = str(r.Actions.MoveToFolder.Folder.FolderPath)
+        except Exception:
+            pass
+        try:
+            item["stop"] = bool(r.Actions.Stop.Enabled)
+        except Exception:
+            pass
+        out.append(item)
+    return out
+
+
+def rule_create(ns: Any, args: Any) -> dict:
+    """Rule: if the subject contains any of the texts, move to a folder. Needs --confirm."""
+    texts = [t for t in args.subject_contains if t.strip()]
+    if not texts:
+        raise ValueError("At least one --subject-contains is required.")
+    dest = find_folder_path(mailbox_root(ns), args.move_to)
+    rules = ns.DefaultStore.GetRules()
+    if any(str(r.Name).casefold() == args.name.casefold() for r in rules):
+        raise ValueError(f"A rule named {args.name!r} already exists.")
+    require_confirm(args, f"CREATE RULE {args.name!r}: incoming mail whose subject contains {texts} -> move to {args.move_to!r}")
+    wait_connected(ns)
+    rule = rules.Create(args.name, 0)  # olRuleReceive
+    cond = rule.Conditions.Subject
+    cond.Enabled = True
+    cond.Text = tuple(texts)
+    act = rule.Actions.MoveToFolder
+    act.Enabled = True
+    act.Folder = dest
+    try:
+        rules.Save(False)
+    except Exception as exc:
+        raise RuntimeError(
+            "Outlook refused to save the rule (known limit: some Exchange profiles reject NEW 'move to folder' rules "
+            "created through COM, while editing existing rules works). Create it in Outlook (Rules > Manage rules) "
+            "or use 'mail organize' with a JSON rules file instead. "
+            f"Detail: {str(exc)[:90]}") from None
+    log_action("rule.create", name=args.name, subject_contains=texts, move_to=args.move_to)
+    return {"rule": args.name, "subject_contains": texts, "move_to": args.move_to, "status": "created"}
 
 
 def save_attachments(ns: Any, args: Any) -> dict:
@@ -849,6 +1054,30 @@ def build_parser() -> argparse.ArgumentParser:
     mm.add_argument("--unread", action="store_true", help="Mark as unread instead of read.")
     mm.add_argument("--max", type=int, default=500)
     _confirm_flag(mm, "change read state in bulk")
+    fc = mail.add_parser("folder-create", help="Create a folder (and missing parents), e.g. 'Practicas/Firmas'.")
+    fc.add_argument("--path", required=True, help="Path under the mailbox root, separated by '/'.")
+    mvm = mail.add_parser("move-many", help="Move messages from a CSV (entry_id,destino) to their folders. Needs --confirm.")
+    mvm.add_argument("--csv", type=Path, required=True)
+    mvm.add_argument("--max", type=int, default=1000)
+    _confirm_flag(mvm, "move messages in bulk")
+    mail.add_parser("rule-list", help="List Outlook rules with conditions, destination and Stop (shows rules that shadow others).")
+    scn = mail.add_parser("scan", help="Fast bulk listing of a folder via an Outlook table (for big or uncached folders).")
+    scn.add_argument("--folder", default="inbox")
+    scn.add_argument("--path", help="Folder path under the mailbox root, e.g. 'Practicas/Firmas' (overrides --folder).")
+    scn.add_argument("--recursive", action="store_true", help="Include subfolders.")
+    scn.add_argument("--limit", type=int, default=0, help="Max rows returned (0 = all).")
+    scn.add_argument("--csv", type=Path, help="Also write all rows to this CSV (entry_id included).")
+    org = mail.add_parser("organize", help="Sort a folder into subfolders by subject patterns from a JSON file. Needs --confirm.")
+    org.add_argument("--rules", type=Path, required=True, help='JSON: [{"subject_contains": ["x"], "move_to": "Folder/Sub"}, ...]')
+    org.add_argument("--folder", default="inbox")
+    org.add_argument("--path", help="Source folder path under the mailbox root (overrides --folder).")
+    org.add_argument("--max", type=int, default=1000)
+    _confirm_flag(org, "move messages")
+    rc = mail.add_parser("rule-create", help="Create a rule: subject contains X -> move to folder. Needs --confirm.")
+    rc.add_argument("--name", required=True)
+    rc.add_argument("--subject-contains", action="append", default=[], help="Repeatable (any of them).")
+    rc.add_argument("--move-to", required=True, help="Folder path under the mailbox root.")
+    _confirm_flag(rc, "create the rule")
     sa = mail.add_parser("save-attachments", help="Save attachments to a folder (scripts/executables skipped).")
     sa.add_argument("entry_id")
     sa.add_argument("--dir", required=True)
@@ -973,6 +1202,18 @@ def dispatch(ns: Any, args: Any) -> Any:
             return delete_many(ns, args)
         if c == "mark-many":
             return mark_many(ns, args)
+        if c == "folder-create":
+            return folder_create(ns, args)
+        if c == "move-many":
+            return move_many(ns, args)
+        if c == "rule-list":
+            return rules_list(ns)
+        if c == "scan":
+            return scan_folder(ns, args)
+        if c == "organize":
+            return organize(ns, args)
+        if c == "rule-create":
+            return rule_create(ns, args)
     if a == "calendar":
         if c == "list":
             start = parse_when(args.start) if args.start else dt.datetime.combine(dt.date.today(), dt.time())
@@ -1007,6 +1248,7 @@ def dispatch(ns: Any, args: Any) -> Any:
 def main(argv: Optional[Sequence[str]] = None, ns: Any = None, out=None, sync_wait: float = 8.0) -> int:
     out = out or sys.stdout
     args = build_parser().parse_args(argv)
+    own_ns = ns is None  # True when we talk to the real Outlook (so we may reconnect)
     if ns is None:
         if sys.platform != "win32":
             print("ERROR: needs Windows with classic Outlook.", file=sys.stderr)
@@ -1030,16 +1272,18 @@ def main(argv: Optional[Sequence[str]] = None, ns: Any = None, out=None, sync_wa
             try:
                 result = dispatch(ns, args)
                 break
-            except (ValueError, NotFound, ConfirmRequired, OSError):
-                raise
+            except (ValueError, NotFound, ConfirmRequired, OSError, RuntimeError):
+                raise  # our own errors carry their own message: never retry them
             except Exception as exc:
-                if attempt == 2:
+                # Only genuine COM errors (Outlook busy or syncing) are worth retrying.
+                if type(exc).__name__ != "com_error" or attempt == 2:
                     raise RuntimeError(f"Outlook did not answer ({exc}). Try again in a moment.") from None
                 time.sleep(1.5)
-                try:
-                    ns = connect()
-                except Exception:
-                    pass
+                if own_ns:  # never swap a caller-supplied namespace for the real Outlook
+                    try:
+                        ns = connect()
+                    except Exception:
+                        pass
     except ConfirmRequired as exc:
         print(f"CONFIRMATION REQUIRED (nothing was done): {exc}\nShow this to the user; re-run with --confirm only after they approve.", file=sys.stderr)
         return 3
