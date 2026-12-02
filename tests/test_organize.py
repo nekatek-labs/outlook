@@ -185,3 +185,39 @@ def test_wait_connected_retries_then_fails(monkeypatch):
     monkeypatch.setattr(o.time, "monotonic", lambda: next(clock))
     with pytest.raises(RuntimeError):
         o.wait_connected(type("NS", (), {"DefaultStore": Dead()})(), timeout=5)
+
+
+# ------------------------------- HTML body --------------------------------
+
+
+def test_strip_html_gives_readable_preview():
+    h = "<p>Hola <b>Johanna</b></p><table><tr><th>N.º</th><th>Certificación</th></tr><tr><td>1</td><td>A &amp; B</td></tr></table>"
+    t = o.strip_html(h)
+    assert "Hola Johanna" in t and "N.º | Certificación" in t and "1 | A & B" in t and "<" not in t
+
+
+def test_send_with_html_body_sets_htmlbody_and_previews_text(ns, tmp_path):
+    hf = tmp_path / "b.html"
+    hf.write_text("<p>Estimada <b>Johanna</b></p><table><tr><td>1</td><td>Cert</td></tr></table>", encoding="utf-8")
+    args = ["mail", "send", "--to", "a@x.com", "--subject", "S", "--html-body-file", str(hf)]
+    code, _ = run(ns, *args)
+    assert code == 3 and ns.created == []  # preview first, nothing created
+    code, res = run(ns, *args, "--confirm")
+    m = ns.created[0]
+    assert code == 0 and res["status"] == "sent" and m.calls == ["Send"]
+    assert "<table>" in m.HTMLBody and "Estimada" in m.HTMLBody
+
+
+def test_html_is_refused_for_replies(ns, tmp_path):
+    hf = tmp_path / "b.html"
+    hf.write_text("<p>x</p>", encoding="utf-8")
+    mid = ns.f["inbox"].Items[0].EntryID
+    code, _ = run(ns, "mail", "draft", "--reply-to", mid, "--html-body-file", str(hf))
+    assert code == 1
+
+
+def test_draft_with_html_body(ns, tmp_path):
+    hf = tmp_path / "b.html"
+    hf.write_text("<table><tr><td>1</td></tr></table>", encoding="utf-8")
+    code, res = run(ns, "mail", "draft", "--to", "a@x.com", "--subject", "S", "--html-body-file", str(hf))
+    assert code == 0 and "<table>" in ns.created[0].HTMLBody and ns.created[0].calls == ["Save"]

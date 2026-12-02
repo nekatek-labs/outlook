@@ -304,7 +304,7 @@ def ensure_sync(ns: Any, wait: float = 8.0, timeout: float = 45.0, poll: float =
 
 def _compose(ns: Any, *, to: Sequence[str], cc: Sequence[str], subject: str, body: str,
              attachments: Sequence[Path], reply_to: Optional[str] = None, reply_all: bool = False,
-             forward: Optional[str] = None) -> Any:
+             forward: Optional[str] = None, html: Optional[str] = None) -> Any:
     to, cc = validate_addresses(to), validate_addresses(cc)
     for f in attachments:
         if not Path(f).is_file():
@@ -327,9 +327,23 @@ def _compose(ns: Any, *, to: Sequence[str], cc: Sequence[str], subject: str, bod
         mail.CC = "; ".join(cc)
     if subject:
         mail.Subject = subject
+    if html:
+        if reply_to or forward:
+            raise ValueError("--html-body-file is only for new messages (it would replace the quoted text).")
+        mail.HTMLBody = html  # real tables/bold; plain Body stays derived by Outlook
     for f in attachments:
         mail.Attachments.Add(str(Path(f).resolve()))
     return mail
+
+
+def strip_html(html: str) -> str:
+    """Readable text of an HTML body, for previews (cells separated by ' | ')."""
+    t = re.sub(r"(?is)<(script|style).*?</\1>", "", html)
+    t = re.sub(r"(?i)</t[dh]>", " | ", t)
+    t = re.sub(r"(?i)<br\s*/?>|</(p|tr|li|h\d|div)>", "\n", t)
+    t = re.sub(r"<[^>]+>", "", t)
+    import html as _h
+    return re.sub(r"[ \t]+", " ", _h.unescape(t)).strip()
 
 
 def mail_result(mail: Any, status: str) -> dict:
@@ -339,12 +353,12 @@ def mail_result(mail: Any, status: str) -> dict:
 
 def create_draft(ns: Any, *, to: Sequence[str] = (), cc: Sequence[str] = (), subject: str = "", body: str = "",
                  reply_to: Optional[str] = None, reply_all: bool = False, forward: Optional[str] = None,
-                 attachments: Sequence[Path] = (), show: bool = False) -> dict:
+                 attachments: Sequence[Path] = (), show: bool = False, html: Optional[str] = None) -> dict:
     """Create and SAVE a draft. Never sends. (main() syncs afterwards.)"""
     if not (reply_to or forward) and not validate_addresses(to):
         raise ValueError("At least one --to is required for a new draft.")
     mail = _compose(ns, to=to, cc=cc, subject=subject, body=body, attachments=attachments,
-                    reply_to=reply_to, reply_all=reply_all, forward=forward)
+                    reply_to=reply_to, reply_all=reply_all, forward=forward, html=html)
     mail.Save()
     if show:
         mail.Display()
@@ -367,10 +381,12 @@ def send_mail(ns: Any, args: Any) -> dict:
         subject = args.subject or ("RE/FW: " + str(orig.Subject))
         who = f" original={str(orig.Subject)!r} from {str(orig.SenderName)!r}"
     preview = (f"SEND {kind}:{who} to={', '.join(to) or '(original sender)'} cc={', '.join(validate_addresses(args.cc)) or '-'} "
-               f"subject={subject!r} attachments={[Path(a).name for a in args.attach]} body={truncate(args.body or '', 300)[0]!r}")
+               f"subject={subject!r} attachments={[Path(a).name for a in args.attach]} "
+               + (f"HTML body ({len(args.html)} chars, shown below as text): {truncate(strip_html(args.html), 1500)[0]!r}"
+                  if getattr(args, "html", None) else f"body={truncate(args.body or '', 300)[0]!r}"))
     require_confirm(args, preview)
     mail = _compose(ns, to=args.to, cc=args.cc, subject=args.subject, body=args.body or "", attachments=args.attach,
-                    reply_to=args.reply_to, reply_all=args.all, forward=args.forward)
+                    reply_to=args.reply_to, reply_all=args.all, forward=args.forward, html=getattr(args, "html", None))
     result = mail_result(mail, "sent")
     mail.Send()
     log_action("mail.send", to=result["to"], cc=result["cc"], subject=result["subject"])
@@ -1028,6 +1044,7 @@ def _add_compose(p: argparse.ArgumentParser, with_confirm: bool) -> None:
     p.add_argument("--subject", default="")
     p.add_argument("--body", help="Plain-text body.")
     p.add_argument("--body-file", type=Path, help="Read the body from a UTF-8 text file.")
+    p.add_argument("--html-body-file", type=Path, help="Send an HTML body (tables, bold) read from a UTF-8 file. New messages only.")
     p.add_argument("--attach", action="append", default=[], type=Path, help="File to attach. Repeatable.")
     p.add_argument("--reply-to", metavar="ENTRY_ID", help="Reply to this message.")
     p.add_argument("--all", action="store_true", help="With --reply-to: reply to all.")
@@ -1215,10 +1232,11 @@ def dispatch(ns: Any, args: Any) -> Any:
         if c in ("draft", "send"):
             if args.body_file:
                 args.body = args.body_file.read_text(encoding="utf-8")
+            args.html = args.html_body_file.read_text(encoding="utf-8") if args.html_body_file else None
             if c == "send":
                 return send_mail(ns, args)
             return create_draft(ns, to=args.to, cc=args.cc, subject=args.subject, body=args.body or "", reply_to=args.reply_to,
-                                reply_all=args.all, forward=args.forward, attachments=args.attach, show=args.show)
+                                reply_all=args.all, forward=args.forward, attachments=args.attach, show=args.show, html=args.html)
         if c == "send-draft":
             return send_draft(ns, args)
         if c == "move":

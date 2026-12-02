@@ -41,6 +41,7 @@ mail rule-create --name N --subject-contains T [--subject-contains T2] --move-to
 mail list [--folder inbox|sent|drafts|deleted|junk|<name>] [--limit 20] [--since YYYY-MM-DD] [--from TEXT] [--subject TEXT] [--unread]
 mail read <entry_id> [--max-chars 6000]               # does not mark as read
 mail draft --to a@x.com [--cc ..] --subject "..." (--body "..." | --body-file f.txt) [--attach file] [--show]
+mail draft ... --html-body-file body.html                 # HTML body with real tables/bold (new messages only; the preview prints it as text)
 mail draft --reply-to <entry_id> [--all] --body "..."     # or --forward <entry_id> --to ...
 mail send  (same options as draft)  --confirm             # sends; needs the user's OK
 mail send-draft <entry_id> --confirm
@@ -84,6 +85,7 @@ JSON with `entry_id`s; changes add `"synced"`. Exit: `0` ok, `1` usage/environme
 - **Scheduled `organize` (Windows Task Scheduler).** Works, with three traps: (1) save the `.ps1` as UTF-8 **with BOM**, because Windows PowerShell 5.1 reads BOM-less files as ANSI and breaks accents in folder names (`Prácticas` -> mojibake -> "Folder not found"); (2) the default task settings refuse to start on battery and stay "Queued" forever (`-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`); (3) a no-op run must be cheap: `organize`/`move-many`/`delete-many` skip the sync when nothing matched. Log to `~/.outlook-skill/organize.log` and filter the `progress:` lines. COM starts classic Outlook hidden, so it does not need to be open.
 - **One sender address can serve several products** (two different display names, "Ruta Estudiante" and "CyberData 2026", both send from the same Gmail address). A rule "From address -> folder + Stop" therefore swallows all of them, and the display name is what tells them apart: that is why `organize` guards on `sender_contains` (display name). Check `rule-list` plus the real address of a few messages before trusting a From-based rule.
 - Messages from a system you own can be **copies of notifications addressed to other people** ("Dear <student>, we request your validation..."): informational for you, not actions. Read a body before deciding it needs you.
+- **Reports with a table need an HTML body.** A plain-text body cannot align columns in Outlook's proportional font. Write the message as HTML (inline styles, `<table>`) and pass `--html-body-file`. To let the user see it before sending, render the file to a PNG with headless Edge (`msedge --headless=new --screenshot=out.png --window-size=1000,1700 file:///...`) and show it next to the skill's text preview; send only after they approve that exact version.
 - Two Outlooks can run at once (new Outlook `olk.exe` and classic). Only classic has COM; a COM call starts classic hidden, so it can exit before syncing unless it stays open.
 
 ## Notes
