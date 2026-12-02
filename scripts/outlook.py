@@ -276,7 +276,7 @@ def walk_folders(ns: Any) -> list[tuple[str, int]]:
 
 MUTATING = {
     ("mail", "draft"), ("mail", "send"), ("mail", "send-draft"), ("mail", "move"), ("mail", "mark"),
-    ("mail", "delete"), ("mail", "delete-many"), ("mail", "mark-many"), ("mail", "move-many"), ("mail", "folder-create"), ("mail", "rule-create"), ("mail", "organize"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
+    ("mail", "delete"), ("mail", "delete-many"), ("mail", "mark-many"), ("mail", "move-many"), ("mail", "folder-create"), ("mail", "rule-create"), ("mail", "rule-enable"), ("mail", "rule-disable"), ("mail", "organize"), ("calendar", "create"), ("calendar", "move"), ("calendar", "delete"),
     ("contacts", "create"), ("contacts", "update"), ("contacts", "delete"),
     ("tasks", "create"), ("tasks", "complete"), ("tasks", "delete"),
 }
@@ -729,6 +729,27 @@ def rules_list(ns: Any) -> list[dict]:
     return out
 
 
+def rule_toggle(ns: Any, args: Any, enable: bool) -> dict:
+    """Enable or disable an EXISTING rule by name (editing existing rules works through COM)."""
+    wait_connected(ns)
+    rules = ns.DefaultStore.GetRules()
+    matches = [r for r in rules if str(r.Name).strip().casefold() == args.name.strip().casefold()]
+    if not matches:
+        raise ValueError(f"No rule named {args.name!r}. Use 'mail rule-list'.")
+    if len(matches) > 1:
+        raise ValueError(f"{len(matches)} rules are named {args.name!r}; rename one in Outlook first.")
+    rule = matches[0]
+    verb = "ENABLE" if enable else "DISABLE"
+    require_confirm(args, f"{verb} rule {str(rule.Name).strip()!r} (currently {'enabled' if rule.Enabled else 'disabled'}); mail already filed stays where it is")
+    rule.Enabled = enable
+    try:
+        rules.Save(False)
+    except Exception as exc:
+        raise RuntimeError(f"Outlook refused to save the change ({str(exc)[:90]}). Change it in Outlook (Rules > Manage rules).") from None
+    log_action("rule.enable" if enable else "rule.disable", name=str(rule.Name).strip())
+    return {"rule": str(rule.Name).strip(), "enabled": enable, "status": "updated"}
+
+
 def rule_create(ns: Any, args: Any) -> dict:
     """Rule: if the subject contains any of the texts, move to a folder. Needs --confirm."""
     texts = [t for t in args.subject_contains if t.strip()]
@@ -1079,6 +1100,10 @@ def build_parser() -> argparse.ArgumentParser:
     org.add_argument("--path", help="Source folder path under the mailbox root (overrides --folder).")
     org.add_argument("--max", type=int, default=1000)
     _confirm_flag(org, "move messages")
+    for _name, _help in (("rule-enable", "Enable an existing rule by name."), ("rule-disable", "Disable an existing rule by name.")):
+        _p = mail.add_parser(_name, help=_help + " Needs --confirm.")
+        _p.add_argument("--name", required=True, help="Rule name as shown by rule-list.")
+        _confirm_flag(_p, "change the rule")
     rc = mail.add_parser("rule-create", help="Create a rule: subject contains X -> move to folder. Needs --confirm.")
     rc.add_argument("--name", required=True)
     rc.add_argument("--subject-contains", action="append", default=[], help="Repeatable (any of them).")
@@ -1220,6 +1245,8 @@ def dispatch(ns: Any, args: Any) -> Any:
             return organize(ns, args)
         if c == "rule-create":
             return rule_create(ns, args)
+        if c in ("rule-enable", "rule-disable"):
+            return rule_toggle(ns, args, enable=(c == "rule-enable"))
     if a == "calendar":
         if c == "list":
             start = parse_when(args.start) if args.start else dt.datetime.combine(dt.date.today(), dt.time())

@@ -101,6 +101,20 @@ def test_organize_missing_destination_or_cap_changes_nothing(practicas, tmp_path
     assert all(m.calls == [] for m in msgs)
 
 
+def test_rule_disable_and_enable_existing_rule_by_name(ns):
+    from test_outlook import Rule, Rules
+    ns.rules.append(Rule("Registro de horas recibido "))  # real names can carry a trailing space
+    ns.rules.append(Rule("Otra"))
+    code, _ = run(ns, "mail", "rule-disable", "--name", "registro de horas recibido")
+    assert code == 3 and ns.rules[0].Enabled is True  # preview only
+    code, res = run(ns, "mail", "rule-disable", "--name", "registro de horas recibido", "--confirm")
+    assert code == 0 and res["enabled"] is False and ns.rules[0].Enabled is False and ns.rules[1].Enabled is True
+    assert Rules.saved >= 1
+    code, res = run(ns, "mail", "rule-enable", "--name", "Registro de horas recibido", "--confirm")
+    assert code == 0 and ns.rules[0].Enabled is True
+    assert run(ns, "mail", "rule-disable", "--name", "no existe", "--confirm")[0] == 1
+
+
 def test_rule_save_refusal_gives_actionable_message(ns, capsys):
     class Refusing(list):
         def Create(self, name, kind):
