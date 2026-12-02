@@ -282,19 +282,44 @@ MUTATING = {
 }
 
 
-def ensure_sync(ns: Any, wait: float = 8.0, timeout: float = 45.0, poll: float = 1.0) -> bool:
-    """Push local changes to the server and confirm the Outbox drained.
+CONNECTED_MIN_MODE = 500  # olExchangeConnectionMode: 100-400 = offline/disconnected, 500+ = connected
 
-    Returns True when a send/receive ran and nothing is left waiting in the
-    Outbox. False means "not confirmed": tell the user, do not claim success.
+
+def exchange_connected(ns: Any) -> bool:
+    """True when Outlook is connected to Exchange (or has no Exchange store at all).
+
+    Mode 400 ("cached, disconnected") is the trap: sends and sync calls return
+    instantly, nothing reaches the server, and the new Outlook never sees the mail.
     """
     try:
+        mode = ns.ExchangeConnectionMode
+    except Exception:
+        return True  # profiles/fakes without the property
+    try:
+        mode = int(mode)
+    except (TypeError, ValueError):
+        return True
+    return mode == 0 or mode >= CONNECTED_MIN_MODE
+
+
+def ensure_sync(ns: Any, wait: float = 8.0, timeout: float = 45.0, poll: float = 1.0) -> bool:
+    """Push local changes to the server and report whether that can be trusted.
+
+    Returns True only when Outlook is connected to Exchange, a send/receive ran
+    and nothing is left in the Outbox. False means "not confirmed": tell the user,
+    do not claim the change is visible in other clients (new Outlook, web, phone).
+    """
+    try:
+        deadline = time.monotonic() + timeout
+        while not exchange_connected(ns):  # wait for Outlook to reconnect
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
         ns.SendAndReceive(False)
         time.sleep(wait)
-        deadline = time.monotonic() + timeout
         while True:
             if int(ns.GetDefaultFolder(FOLDERS["outbox"]).Items.Count) == 0:
-                return True
+                return exchange_connected(ns)  # still connected after the wait
             if time.monotonic() >= deadline:
                 return False
             time.sleep(poll)
@@ -1350,8 +1375,9 @@ def main(argv: Optional[Sequence[str]] = None, ns: Any = None, out=None, sync_wa
         # Every change is pushed to the server and checked, always (a no-op run changes nothing: no sync needed).
         result["synced"] = ensure_sync(ns, wait=sync_wait, timeout=45.0 if sync_wait else 0.0)
         if not result["synced"]:
-            print("WARNING: change saved locally but sync with the server was NOT confirmed. "
-                  "Do not tell the user it is visible everywhere; check Outlook's connection.", file=sys.stderr)
+            print("WARNING: change saved locally but sync with the server was NOT confirmed (Outlook may be disconnected "
+                  "from Exchange). Do not tell the user it is visible in the new Outlook, web or phone; "
+                  "re-run 'mail rule-list' or any command later to retry, and tell the user.", file=sys.stderr)
             exit_code = 4
     if args.json:
         _dump(result, out)

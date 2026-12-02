@@ -221,3 +221,29 @@ def test_draft_with_html_body(ns, tmp_path):
     hf.write_text("<table><tr><td>1</td></tr></table>", encoding="utf-8")
     code, res = run(ns, "mail", "draft", "--to", "a@x.com", "--subject", "S", "--html-body-file", str(hf))
     assert code == 0 and "<table>" in ns.created[0].HTMLBody and ns.created[0].calls == ["Save"]
+
+
+# ------------------------------- connection-aware sync --------------------
+
+
+def test_exchange_connected_modes():
+    for mode, expected in ((0, True), (100, False), (200, False), (300, False), (400, False), (500, True), (700, True), (800, True)):
+        assert o.exchange_connected(type("N", (), {"ExchangeConnectionMode": mode})()) is expected
+    assert o.exchange_connected(type("N", (), {})()) is True  # no property: assume connected
+
+
+def test_disconnected_outlook_is_never_reported_as_synced(ns):
+    ns.ExchangeConnectionMode = 400  # "cached, disconnected": the silent trap
+    code, res = run(ns, "tasks", "create", "--subject", "t")
+    assert code == 4 and res["synced"] is False and ns.sync_calls == 0  # did not pretend to sync
+
+
+def test_sync_waits_for_reconnection(ns, monkeypatch):
+    modes = iter([400, 400, 700, 700, 700])
+    monkeypatch.setattr(o.time, "sleep", lambda s: None)
+    type(ns).ExchangeConnectionMode = property(lambda self: next(modes))
+    try:
+        assert o.ensure_sync(ns, wait=0, timeout=60) is True
+        assert ns.sync_calls == 1
+    finally:
+        del type(ns).ExchangeConnectionMode
